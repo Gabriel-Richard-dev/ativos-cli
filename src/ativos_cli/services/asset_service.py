@@ -75,7 +75,25 @@ class AssetService:
             in_wallet=self.repo.in_wallet(ticker),
         )
 
+    def _reject_lost_dividends(self, result: FetchResult) -> None:
+        """Transforma em falha uma coleta sem rendimento de um ativo que já teve.
+
+        As fontes guardam mais de um ano de rendimentos: se o de meses atrás sumiu, a
+        resposta veio incompleta, e gravá-la trocaria o dado bom por "sem proventos".
+        """
+        if result.status != FetchStatus.OK or not result.data or result.data.datacom:
+            return
+        saved = self.repo.last_valid(result.ticker)
+        if saved is None or saved.datacom is None:
+            return
+        if saved.datacom < now_utc().date() - config.DIVIDEND_MEMORY:
+            return
+        result.status = FetchStatus.ERROR
+        result.data = None
+        result.error = "O site respondeu sem os rendimentos. Mantido o último dado salvo."
+
     def _record(self, result: FetchResult) -> AssetView:
+        self._reject_lost_dividends(result)
         self.repo.save_snapshot(result)
         if result.status == FetchStatus.OK and result.data:
             self.repo.mark_validated(result.ticker, result.data.name, result.data.asset_type)

@@ -33,11 +33,18 @@ HOST_DELAY_SECONDS = {
 }
 DOWNLOAD_TIMEOUT_SECONDS = 20
 RETRY_TIMES = 2
+# O serviço de fundos da B3 às vezes aceita a conexão e não responde mais; a mesma consulta
+# repetida responde em menos de 1 s. Vale desistir antes e tentar mais vezes.
+HOST_TIMEOUT_SECONDS = {"sistemaswebb3-listados.b3.com.br": 10}
+HOST_RETRY_TIMES = {"sistemaswebb3-listados.b3.com.br": 3}
 
 # A pesquisa consulta a página de cada resultado para mostrar a data-com.
 SEARCH_LIMIT = 10
 # Na pesquisa, ativos consultados há menos tempo que isso usam o dado salvo.
 SEARCH_FRESH_FOR = timedelta(hours=1)
+
+# Um ativo com rendimento há menos tempo que isso não vira "sem proventos" de repente.
+DIVIDEND_MEMORY = timedelta(days=365)
 
 # Dados coletados há mais tempo que isso são marcados como potencialmente desatualizados.
 STALE_AFTER = timedelta(hours=24)

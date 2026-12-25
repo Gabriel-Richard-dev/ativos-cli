@@ -3,7 +3,7 @@
 O fiis.com.br é usado só para o que as fontes oficiais não dão de forma simples:
 - o nome e o CNPJ de cada fundo, a partir do objeto `dataLayer_content` da página do
   fundo (`pagePostTerms.meta`), para achar os avisos dele no FundosNet;
-- o catálogo da pesquisa, do índice `data-island="search"` presente em todas as páginas.
+- os nomes curtos dos fundos na pesquisa, do índice de busca presente em todas as páginas.
 """
 
 import html
@@ -16,6 +16,9 @@ from ativos_cli.errors import ParseError
 from ativos_cli.models import CatalogEntry, FundIdentity
 
 _DATALAYER_MARKER = "var dataLayer_content ="
+# O índice de busca já esteve no atributo `data-props` da ilha "search" e hoje fica num
+# <script type="application/json" id="search-index">. Os dois formatos são aceitos.
+_SEARCH_SCRIPT = re.compile(r'<script\b[^>]*\bid="search-index"[^>]*>(.*?)</script>', re.DOTALL)
 _SEARCH_ISLAND = re.compile(r'data-island="search"\s+data-props="([^"]*)"')
 _TICKER = re.compile(r"^[A-Z]{4}\d{2}B?$")
 
@@ -57,11 +60,14 @@ def parse_fund_identity(page: str, expected_ticker: str | None = None) -> FundId
 
 
 def parse_catalog(page: str) -> list[CatalogEntry]:
-    match = _SEARCH_ISLAND.search(page)
-    if not match:
+    if match := _SEARCH_SCRIPT.search(page):
+        payload = match.group(1)
+    elif match := _SEARCH_ISLAND.search(page):
+        payload = html.unescape(match.group(1))
+    else:
         raise ParseError("Estrutura da página mudou: índice de busca não encontrado.")
     try:
-        props = json.loads(html.unescape(match.group(1)))
+        props = json.loads(payload)
         index = props["index"]
     except (ValueError, KeyError, TypeError) as exc:
         raise ParseError("Estrutura da página mudou: índice de busca inválido.") from exc

@@ -506,7 +506,7 @@ def search_command(
 @catalog_app.command("update")
 @handle_errors
 def catalog_update_command() -> None:
-    """Baixa a lista de FIIs (fiis.com.br) e de ETFs (B3) para a pesquisa."""
+    """Baixa a lista de FIIs, Fiagros e ETFs (B3 e fiis.com.br) para a pesquisa."""
     update_catalog(_state)
 
 

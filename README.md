@@ -147,13 +147,19 @@ Para achar os avisos de um fundo no FundosNet é preciso o CNPJ dele, descoberto
 vez por fundo e guardado em cache:
 
 1. na página do fundo no [fiis.com.br](https://fiis.com.br);
-2. se ela não existir, no cadastro de FIIs dos [dados abertos da CVM](https://dados.cvm.gov.br),
+2. se ela não existir ou o site falhar, no cadastro de FIIs dos [dados abertos da CVM](https://dados.cvm.gov.br),
    pelo código do ISIN;
 3. para fundos que mudaram de ticker (ex.: MALL11 → PMLL11, cujo ISIN na CVM ainda é
-   o antigo), pelo nome oficial do fundo na busca de fundos listados da B3.
+   o antigo), pelo nome oficial do fundo na busca de fundos listados da B3;
+4. para os que a CVM não traz (Fiagros, ou fundos que mudaram também de nome, como o
+   PCIP11), pela busca de fundos do FundosNet, lendo o CNPJ num aviso do próprio fundo.
+
+Se nada disso achar o fundo, ou se o FundosNet falhar, valem os proventos que a B3
+informa para ele (a mesma fonte dos ETFs).
 
 O aviso do FundosNet confirma o CNPJ: ele precisa trazer o ticker procurado. A lista de
-fundos da pesquisa vem do fiis.com.br (FIIs) e da B3 (ETFs).
+fundos da pesquisa vem da B3 (FIIs, Fiagros, FI-Infra e ETFs), com os nomes curtos do
+fiis.com.br; se uma das fontes falhar, a pesquisa segue com as outras.
 
 **ETFs** não publicam avisos estruturados no FundosNet. Para eles:
 
@@ -184,7 +190,7 @@ consultados em paralelo.
 
 **Boas práticas de acesso:** intervalo mínimo entre requisições ao mesmo site (0,25 s
 no fiis.com.br e 0,1 s nos servidores da B3), no máximo 2 novas tentativas em caso de
-falha, e identificação como `ativos-cli`. Só consulta quando você pede. O Status
+falha (3 no serviço de fundos da B3, que às vezes não responde), e identificação como `ativos-cli`. Só consulta quando você pede. O Status
 Invest bloqueia acesso automatizado (Cloudflare) e por isso não é usado.
 
 ## Cache e falhas
@@ -192,6 +198,8 @@ Invest bloqueia acesso automatizado (Cloudflare) e por isso não é usado.
 - Toda consulta é gravada no histórico, com sucesso ou falha.
 - Uma falha nunca apaga o último dado válido. A tabela mostra o dado anterior e,
   abaixo dela, o ativo que falhou com o motivo.
+- Uma resposta sem rendimentos para um ativo que teve algum nos últimos 12 meses conta
+  como falha: a B3 às vezes responde vazio por engano.
 - Na consulta de um ativo, dados lidos do banco vêm com um aviso de quando foram
   coletados (e se têm mais de 24 horas).
 - Remover da carteira mantém o histórico, exceto com `--purge`.

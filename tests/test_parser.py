@@ -66,6 +66,13 @@ class TestCatalog:
         assert by_ticker["MXRF11"] == "Maxi Renda"
         assert by_ticker["KNCR11"]
 
+    def test_catalog_in_json_script(self):
+        # Formato do site desde dez/2026.
+        page = """<div data-island="search" data-props="{&quot;variant&quot;:&quot;header&quot;}"
+            data-props-src="search-index"></div><script type="application/json"
+            id="search-index">{"index":[{"tk":"MXRF11","nm":"Maxi Renda"}]}</script>"""
+        assert [(e.ticker, e.name) for e in parse_catalog(page)] == [("MXRF11", "Maxi Renda")]
+
     def test_catalog_structure_change(self):
         with pytest.raises(ParseError):
             parse_catalog("<html></html>")

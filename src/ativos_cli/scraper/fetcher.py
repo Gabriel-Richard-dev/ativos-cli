@@ -2,13 +2,15 @@
 
 Para cada ticker:
 1. CNPJ e nome, uma única vez por fundo (fica em cache): página do fundo no
-   fiis.com.br; se ela não existir, cadastro da CVM pelo ISIN e, para fundos que
-   mudaram de ticker, pelo nome oficial informado pela B3. O aviso do FundosNet
-   confirma: ele precisa trazer o ticker procurado.
+   fiis.com.br; se ela não existir (ou o site falhar), cadastro da CVM pelo ISIN e, para
+   fundos que mudaram de ticker, pelo nome oficial informado pela B3; por fim, busca do
+   FundosNet por esse nome. O aviso do FundosNet confirma: ele precisa trazer o ticker
+   procurado.
 2. Data-com, valor e pagamento: último aviso de rendimentos no FundosNet (B3), e o
    aviso de antes dele para o rendimento anterior (cotação-base no COTAHIST, como o
    atual). Avisos publicados não mudam, então cada um é lido uma vez e fica em cache;
-   numa atualização com cache, sobra uma requisição (a busca) por fundo.
+   numa atualização com cache, sobra uma requisição (a busca) por fundo. Sem CNPJ, sem
+   avisos ou com o FundosNet fora do ar, valem os proventos informados pela B3.
 3. Cotação-base: fechamento da data-com no arquivo COTAHIST da B3 (cache por dia), o
    mesmo que o Status Invest mostra. Enquanto o arquivo do dia não sai (manhã
    seguinte), usa a cotação-base e o Rend. % do card de rendimento do Status Invest;
@@ -31,7 +33,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -58,8 +60,9 @@ log = logging.getLogger(__name__)
 YIELD_PLACES = 4
 # A lista de ETFs muda pouco: baixada de novo uma vez por semana.
 ETF_LIST_REFRESH_SECONDS = 7 * 24 * 3600
-# A B3 às vezes responde a lista vazia por engano; tenta de novo algumas vezes.
-ETF_LIST_ATTEMPTS = 3
+# A B3 às vezes responde vazio por engano; tenta de novo algumas vezes.
+EMPTY_ATTEMPTS = 3
+FUNDOSNET_HEADERS = {"X-Requested-With": "XMLHttpRequest"}
 
 
 def local_today() -> date:
@@ -130,16 +133,38 @@ class OfficialFetcher:
         return [results[t] for t in tickers]
 
     def fetch_catalog(self) -> list[CatalogEntry]:
-        """FIIs do fiis.com.br mais os ETFs da B3 (sem a lista de ETFs, só os FIIs)."""
-        fiis = parse_catalog(self.http.get(config.CATALOG_URL).decode("utf-8", "replace"))
+        """Fundos e ETFs listados na B3, mais os nomes curtos dos FIIs no fiis.com.br.
+
+        Uma fonte com falha não impede as outras; só levanta erro se todas falharem.
+        """
+        error: AtivosError | None = None
+        entries: dict[str, CatalogEntry] = {}
+        try:
+            page = self.http.get(config.CATALOG_URL).decode("utf-8", "replace")
+            entries = {e.ticker: e for e in parse_catalog(page)}
+        except AtivosError as exc:
+            log.debug("Lista do fiis.com.br indisponível: %s", exc)
+            error = exc
+        for fund_type in b3.FUND_TYPES:
+            try:
+                funds = self._download_fund_type(fund_type)
+            except AtivosError as exc:
+                log.debug("Lista de %s indisponível: %s", fund_type, exc)
+                error = exc
+                continue
+            for ticker, name in funds.items():
+                # A B3 só informa o código: "XXXX11B" do fiis.com.br é o mesmo fundo.
+                if ticker not in entries and f"{ticker}B" not in entries:
+                    entries[ticker] = CatalogEntry(ticker=ticker, name=name)
         try:
             etfs = self.etfs(refresh=True)
         except AtivosError as exc:
             log.debug("Lista de ETFs indisponível: %s", exc)
-            etfs = {}
-        entries = {e.ticker: e for e in fiis}
+            error, etfs = exc, {}
         for ticker, name in etfs.items():
             entries[ticker] = CatalogEntry(ticker=ticker, name=name, asset_type=AssetType.ETF)
+        if not entries:
+            raise error or AtivosError("Nenhuma fonte informou a lista de fundos.")
         return sorted(entries.values(), key=lambda e: e.ticker)
 
     # --- ETFs ------------------------------------------------------------------
@@ -161,44 +186,61 @@ class OfficialFetcher:
                 self._etfs = cached
                 return cached
             try:
-                etfs = self._download_etfs()
+                etfs, complete = self._download_etfs()
             except AtivosError:
                 if not cached:
                     self._etfs = {}
                     raise
                 etfs = cached  # lista antiga vale mais que nenhuma
             else:
+                if complete:
+                    self.etf_cache.set("updated_at", time.time())
+                    self.etf_cache.set("types", list(b3.ETF_TYPES))
+                else:
+                    # Faltou uma categoria: completa com a lista antiga e, sem marcar como
+                    # atualizada, baixa de novo na próxima vez.
+                    etfs = (cached or {}) | etfs
                 self.etf_cache.set("etfs", etfs)
-                self.etf_cache.set("updated_at", time.time())
-                self.etf_cache.set("types", list(b3.ETF_TYPES))
             self._etfs = etfs
             return etfs
 
-    def _download_etfs(self) -> dict[str, str]:
-        """Todas as categorias de ETF; uma categoria com falha não impede as outras."""
+    def _download_etfs(self) -> tuple[dict[str, str], bool]:
+        """ETFs de todas as categorias, e se nenhuma delas falhou."""
         etfs: dict[str, str] = {}
         error: AtivosError | None = None
         for etf_type in b3.ETF_TYPES:
             try:
-                etfs |= self._download_etf_type(etf_type)
+                etfs |= self._download_fund_type(etf_type)
             except AtivosError as exc:
                 log.debug("Lista de %s indisponível: %s", etf_type, exc)
                 error = exc
         if not etfs:
             raise error or AtivosError("A B3 não informou a lista de ETFs.")
-        return etfs
+        return etfs, error is None
 
-    def _download_etf_type(self, etf_type: str) -> dict[str, str]:
-        etfs: dict[str, str] = {}
+    def _download_fund_type(self, fund_type: str) -> dict[str, str]:
+        """Tickers e nomes de uma categoria. Todas têm fundos: lista vazia é falha da B3."""
+        funds: dict[str, str] = {}
         page, pages = 1, 1
         while page <= pages:
-            for _ in range(ETF_LIST_ATTEMPTS):
-                found, pages = b3.parse_etf_list(self.http.get(b3.etf_list_url(etf_type, page)))
-                if pages:
+            for _ in range(EMPTY_ATTEMPTS):
+                found, total = b3.parse_fund_list(self.http.get(b3.fund_list_url(fund_type, page)))
+                if found:
                     break
-            etfs |= found
+            else:
+                raise AtivosError(f"A B3 respondeu a lista de {fund_type} vazia.")
+            funds |= found
+            pages = total
             page += 1
-        return etfs
+        return funds
+
+    def _distributions(self, ticker: str) -> list[b3.Distribution]:
+        """Proventos da B3. Resposta em branco é tentada de novo: pode ser engano dela."""
+        for _ in range(EMPTY_ATTEMPTS):
+            payload = self.http.get(b3.supplement_url(ticker))
+            if payload.strip():
+                break
+        return b3.parse_distributions(payload, ticker)
 
     def _is_etf(self, ticker: str) -> bool:
         try:
@@ -232,15 +274,22 @@ class OfficialFetcher:
         """
         name = self.etfs().get(ticker)
         data = FundData(ticker=ticker, name=name, asset_type=AssetType.ETF)
-        distributions = b3.parse_distributions(self.http.get(b3.supplement_url(ticker)), ticker)
+        distributions = self._distributions(ticker)
         declared = [(d.datacom, d.valor, d.data_pagamento) for d in distributions]
         source = "proventos B3"
 
         today = local_today()
+        month_start = today.replace(day=1)
         schedule = self._etf_schedule(ticker, name)
         latest = declared[0][0] if declared else None
-        if latest is None or latest < today.replace(day=1):
-            pending = [s for s in schedule if latest is None or s.datacom > latest]
+        if latest is None and any(s.valor and s.datacom < month_start for s in schedule):
+            # A gestora já pagou em outros meses: a lista vazia é falha da B3, não um ETF
+            # sem proventos. Com o erro, a carteira mantém o último dado salvo.
+            raise AtivosError("A B3 não informou os proventos agora. Tente mais tarde.")
+        if latest is None or latest < month_start:
+            # A agenda traz também os meses passados, que não são a próxima data-com.
+            since = month_start if latest is None else latest + timedelta(days=1)
+            pending = [s for s in schedule if s.datacom >= since]
             if pending:
                 first = pending[0]
                 declared.insert(0, (first.datacom, first.valor, first.data_pagamento))
@@ -290,21 +339,27 @@ class OfficialFetcher:
         )
         if self._is_etf(ticker):
             return self._fetch_etf(result)
+        identity = None
         try:
-            identity = self._identity(ticker)
+            try:
+                identity = self._identity(ticker)
+                result.data = self._fund_data(identity)
+                failure = None
+            except AtivosError as exc:
+                failure = exc
+            if failure or result.data.datacom is None:
+                # Reserva: os proventos do fundo informados pela B3.
+                name = identity.name if identity else None
+                result.data = self._listed_fund_data(ticker, name) or result.data
+            if result.data is None:
+                raise failure
         except HttpStatusError as exc:
-            if exc.status == 404:
+            if exc.status == 404 and identity is None:
                 result.status = FetchStatus.NOT_FOUND
                 result.error = f"Ativo {ticker} não encontrado."
             else:
                 result.error = str(exc)
             return result
-        except AtivosError as exc:
-            result.error = str(exc)
-            return result
-
-        try:
-            result.data = self._fund_data(identity)
         except AtivosError as exc:
             result.error = str(exc)
             return result
@@ -314,6 +369,9 @@ class OfficialFetcher:
             return result
 
         result.status = FetchStatus.OK
+        if result.data.source_field == "proventos B3":
+            result.source_url = b3.supplement_url(ticker)
+            return result
         result.source_url = fundosnet.search_page_url(identity.cnpj)
         if result.data.source_field:
             notice_id = int(result.data.source_field.rsplit(" ", 1)[-1])
@@ -327,9 +385,8 @@ class OfficialFetcher:
         try:
             page = self.http.get(config.fund_url(ticker)).decode("utf-8", "replace")
             identity = parse_fund_identity(page, expected_ticker=ticker)
-        except HttpStatusError as exc:
-            if exc.status != 404:
-                raise
+        except AtivosError as exc:  # sem a página, ou site fora do ar, bloqueando ou mudado
+            log.debug("fiis.com.br sem %s: %s", ticker, exc)
             identity = self._registered_identity(ticker)
             if identity is None:
                 raise
@@ -337,14 +394,76 @@ class OfficialFetcher:
         return identity
 
     def _registered_identity(self, ticker: str) -> FundIdentity | None:
-        """CNPJ pelo cadastro da CVM: primeiro pelo ISIN, depois pelo nome na B3."""
-        fund = self.registry.by_ticker(ticker)
-        if fund is None:
-            name = b3.parse_fund_name(self.http.get(b3.funds_search_url(ticker)), ticker)
-            fund = self.registry.by_name(name) if name else None
-        if fund is None:
+        """CNPJ pelo cadastro da CVM (ISIN, depois nome na B3) ou pela busca do FundosNet."""
+        name = None
+        try:
+            fund = self.registry.by_ticker(ticker)
+            if fund is None and (name := self._listed_name(ticker)):
+                fund = self.registry.by_name(name)
+        except AtivosError as exc:
+            log.debug("Cadastro da CVM indisponível para %s: %s", ticker, exc)
+            fund = None
+        if fund is not None:
+            return FundIdentity(ticker=ticker, name=fund.name, cnpj=fund.cnpj)
+        name = name or self._listed_name(ticker)
+        return self._fundosnet_identity(ticker, name) if name else None
+
+    def _listed_name(self, ticker: str) -> str | None:
+        """Nome oficial do fundo na B3, em qualquer categoria."""
+        for fund_type in b3.FUND_TYPES:
+            try:
+                payload = self.http.get(b3.funds_search_url(ticker, fund_type))
+                name = b3.parse_fund_name(payload, ticker)
+            except AtivosError as exc:
+                log.debug("Busca de %s em %s falhou: %s", ticker, fund_type, exc)
+                continue
+            if name:
+                return name
+        return None
+
+    def _fundosnet_identity(self, ticker: str, name: str) -> FundIdentity | None:
+        """CNPJ lido de um aviso do próprio fundo, achado pelo nome no FundosNet.
+
+        Cobre Fiagros (fora do cadastro de FIIs da CVM) e fundos que mudaram de nome e de
+        ticker (ex.: PCIP11). Só vale um aviso que traga o ticker procurado.
+        """
+        try:
+            fund_ids = fundosnet.parse_funds(
+                self.http.get(fundosnet.funds_url(name), FUNDOSNET_HEADERS)
+            )
+            for fund_id in fund_ids[:3]:
+                url = fundosnet.search_url(fund_id=fund_id)
+                for notice in fundosnet.parse_search(self.http.get(url, FUNDOSNET_HEADERS)):
+                    payload = self.http.get(fundosnet.document_url(notice.id))
+                    if fundosnet.parse_notice(payload, ticker, notice.id) is None:
+                        continue
+                    if cnpj := fundosnet.parse_notice_cnpj(payload):
+                        return FundIdentity(ticker=ticker, name=name, cnpj=cnpj)
+        except AtivosError as exc:
+            log.debug("Busca de %s no FundosNet falhou: %s", ticker, exc)
+        return None
+
+    def _listed_fund_data(self, ticker: str, name: str | None) -> FundData | None:
+        """Rendimentos do fundo pelos proventos da B3, ou None se ela não tiver nenhum."""
+        if not self._etfs:  # sem a lista de ETFs, o ticker pode ser um: não arrisca o tipo
             return None
-        return FundIdentity(ticker=ticker, name=fund.name, cnpj=fund.cnpj)
+        try:
+            distributions = self._distributions(ticker)
+            if not distributions:
+                return None
+            data = FundData(ticker=ticker, name=name or self._listed_name(ticker))
+            current = distributions[0]
+            data.datacom = current.datacom
+            data.rendimento = current.valor
+            data.data_pagamento = current.data_pagamento
+            data.source_field = "proventos B3"
+            self._fill_base_price(data, ticker, current.datacom, current.valor, status_invest=True)
+        except AtivosError as exc:
+            log.debug("Proventos da B3 indisponíveis para %s: %s", ticker, exc)
+            return None
+        if len(distributions) > 1:
+            self._fill_previous(data, ticker, distributions[1].datacom, distributions[1].valor)
+        return data
 
     def _fund_data(self, identity: FundIdentity) -> FundData:
         data = FundData(ticker=identity.ticker, name=identity.name)
@@ -451,9 +570,7 @@ class OfficialFetcher:
     ) -> tuple[fundosnet.Dividend | None, fundosnet.Dividend | None]:
         """Rendimento atual e o da data-com anterior a ele (None quando não houver)."""
         notices = fundosnet.parse_search(
-            self.http.get(
-                fundosnet.search_url(identity.cnpj), {"X-Requested-With": "XMLHttpRequest"}
-            )
+            self.http.get(fundosnet.search_url(identity.cnpj), FUNDOSNET_HEADERS)
         )
         # A busca vem do aviso mais novo para o mais antigo: o primeiro com rendimento
         # para o ticker é o atual; o anterior é o primeiro depois dele com data-com mais

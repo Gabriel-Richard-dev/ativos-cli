@@ -35,6 +35,16 @@ class FakeHttp:
         return self.routes[url]
 
 
+def etf_list_routes(first: bytes) -> dict[str, bytes]:
+    """Todas as categorias de ETF: `first` na principal e um ETF qualquer nas demais."""
+    other = {
+        "page": {"totalRecords": 1, "totalPages": 1},
+        "results": [{"acronym": "OUTR", "fundName": "OUTRO ETF"}],
+    }
+    routes = {b3.fund_list_url(t, 1): json.dumps(other).encode() for t in b3.ETF_TYPES}
+    return routes | {b3.fund_list_url("ETF", 1): first}
+
+
 def mxrf_routes(cotahist_day: date | None = date(2026, 10, 30)) -> dict[str, bytes]:
     search = fixture_text("fnet_busca_mxrf11.json")
     routes = {
@@ -47,7 +57,7 @@ def mxrf_routes(cotahist_day: date | None = date(2026, 10, 30)) -> dict[str, byt
             "COTAHIST_D29102026.ZIP"
         ),
         # Lista de ETFs: com ela em cache, consultar um FII não a baixa de novo.
-        b3.etf_list_url("ETF", 1): fixture_bytes("b3_etfs.json"),
+        **etf_list_routes(fixture_bytes("b3_etfs.json")),
     }
     if cotahist_day:
         # Reaproveita o arquivo de 29/10 como se fosse o fechamento da data-com.
@@ -392,7 +402,7 @@ def cotahist(day: date, closes: dict[str, str]) -> bytes:
 
 def etf_routes(cotahist_day: date | None = date(2026, 11, 9)) -> dict[str, bytes]:
     routes = {
-        b3.etf_list_url("ETF", 1): fixture_bytes("b3_etfs.json"),
+        **etf_list_routes(fixture_bytes("b3_etfs.json")),
         b3.supplement_url("NDIV11"): fixture_bytes("b3_proventos_ndiv11.json"),
         f"{b3.BASE_URL}/{b3.cotahist_name(date(2026, 10, 7))}": cotahist(
             date(2026, 10, 7), {"NDIV11": "11.20"}
@@ -406,8 +416,8 @@ def etf_routes(cotahist_day: date | None = date(2026, 11, 9)) -> dict[str, bytes
 
 
 class TestEtfs:
-    def test_parse_etf_list(self):
-        etfs, pages = b3.parse_etf_list(fixture_bytes("b3_etfs.json"))
+    def test_parse_fund_list(self):
+        etfs, pages = b3.parse_fund_list(fixture_bytes("b3_etfs.json"))
         assert pages == 1
         assert set(etfs) == {"NDIV11", "BOVA11"}  # código com outro tamanho fica de fora
         assert etfs["NDIV11"].startswith("NU RENDA IBOV SMART DIVIDENDOS (NDIV) FUNDO DE ÍNDICE ")
@@ -504,7 +514,7 @@ class TestEtfs:
             "page": {"totalRecords": 1, "totalPages": 1},
             "results": [{"acronym": "ETHY", "fundName": "BUENA VISTA DEX ETHEREUM HIGH INCOME"}],
         }
-        routes = etf_routes() | {b3.etf_list_url("ETF-CRIPTO", 1): json.dumps(crypto).encode()}
+        routes = etf_routes() | {b3.fund_list_url("ETF-CRIPTO", 1): json.dumps(crypto).encode()}
         etfs = OfficialFetcher(tmp_path, http=FakeHttp(routes)).etfs()
         assert "ETHY11" in etfs
         assert "NDIV11" in etfs
@@ -518,7 +528,7 @@ class TestEtfs:
         cache.write_text(json.dumps(data), encoding="utf-8")
         http = FakeHttp(etf_routes())
         OfficialFetcher(tmp_path, http=http).fetch(["NDIV11"])
-        assert b3.etf_list_url("ETF", 1) in http.requests
+        assert b3.fund_list_url("ETF", 1) in http.requests
 
     def test_empty_list_answer_is_retried(self, tmp_path):
         empty = b'{"page": {"totalRecords": 0, "totalPages": 0}, "results": []}'
@@ -526,7 +536,7 @@ class TestEtfs:
 
         class Flaky(FakeHttp):
             def get(self, url, headers=None):
-                if url == b3.etf_list_url("ETF", 1):
+                if url == b3.fund_list_url("ETF", 1):
                     self.requests.append(url)
                     return next(answers)
                 return super().get(url, headers)
@@ -536,18 +546,19 @@ class TestEtfs:
 
     def test_without_etf_list_fiis_still_work(self, tmp_path):
         routes = mxrf_routes()
-        del routes[b3.etf_list_url("ETF", 1)]
+        for etf_type in b3.ETF_TYPES:
+            del routes[b3.fund_list_url(etf_type, 1)]
         routes["https://fiis.com.br/kncr11/"] = fixture_bytes("fiis_kncr11.html")
         http = FakeHttp(routes)
         results = OfficialFetcher(tmp_path, http=http).fetch(["MXRF11", "KNCR11"])
         assert results[0].status == FetchStatus.OK
         # A lista é tentada uma vez por execução, não a cada ticker.
-        assert http.requests.count(b3.etf_list_url("ETF", 1)) == 1
+        assert http.requests.count(b3.fund_list_url("ETF", 1)) == 1
 
     def test_catalog_includes_etfs(self, tmp_path):
         routes = {
             "https://fiis.com.br/lista-de-fundos-imobiliarios/": fixture_bytes("fiis_lista.html"),
-            b3.etf_list_url("ETF", 1): fixture_bytes("b3_etfs.json"),
+            b3.fund_list_url("ETF", 1): fixture_bytes("b3_etfs.json"),
         }
         entries = OfficialFetcher(tmp_path, http=FakeHttp(routes)).fetch_catalog()
         by_ticker = {e.ticker: e for e in entries}
@@ -584,7 +595,7 @@ def qqqi_routes(declared_until: str = "20/10/2026") -> dict[str, bytes]:
         ]
     }  # fmt: skip
     return {
-        b3.etf_list_url("ETF", 1): json.dumps(etfs).encode(),
+        b3.fund_list_url("ETF", 1): json.dumps(etfs).encode(),
         b3.supplement_url("QQQI11"): json.dumps(proventos).encode(),
         buenavista.schedule_url("QQQI11"): fixture_bytes("buenavista_qqqi11.json"),
         f"{b3.BASE_URL}/{b3.cotahist_name(date(2026, 10, 20))}": cotahist(
@@ -659,3 +670,156 @@ def test_busca_do_fundosnet_inclui_fiagros():
     url = fundosnet.search_url(CNPJ)
     assert "tipoFundo=&" in url
     assert "tipoFundo=1" not in url
+
+
+def fund_list(*funds: tuple[str, str]) -> bytes:
+    return json.dumps(
+        {
+            "page": {"totalRecords": len(funds), "totalPages": 1},
+            "results": [{"acronym": code, "fundName": name} for code, name in funds],
+        }
+    ).encode()
+
+
+def dividends(code: str, *rows: tuple[str, str, str], isin_suffix: str = "CTF003") -> list[dict]:
+    return [
+        {"isinCode": f"BR{code}{isin_suffix}", "label": "RENDIMENTO", "lastDatePrior": d,
+         "rate": v, "paymentDate": p}
+        for d, v, p in rows
+    ]  # fmt: skip
+
+
+class TestB3EmptyAnswers:
+    """A B3 às vezes responde vazio por engano."""
+
+    @pytest.fixture(autouse=True)
+    def today(self, monkeypatch):
+        monkeypatch.setattr(fetcher_module, "local_today", lambda: date(2026, 11, 12))
+
+    @pytest.mark.parametrize("empty", [b"", b'{"cashDividends": []}'])
+    def test_empty_answer_does_not_show_oldest_scheduled_date(self, tmp_path, empty):
+        # Antes, a data-com virava a primeira linha da agenda da gestora (2024/2025).
+        routes = qqqi_routes() | {b3.supplement_url("QQQI11"): empty}
+        [result] = OfficialFetcher(tmp_path, http=FakeHttp(routes)).fetch(["QQQI11"])
+        assert result.status == FetchStatus.ERROR
+        assert "não informou os proventos" in result.error
+
+    def test_new_etf_uses_upcoming_date(self, tmp_path):
+        schedule = {
+            "Dividends x CDI": [
+                {"Ticker": "QQQI11", "Data COM": "17/11/2026", "Data Liquidação": "08/12/2026"}
+            ]
+        }
+        routes = qqqi_routes() | {
+            b3.supplement_url("QQQI11"): b"",
+            buenavista.schedule_url("QQQI11"): json.dumps(schedule).encode(),
+        }
+        [result] = OfficialFetcher(tmp_path, http=FakeHttp(routes)).fetch(["QQQI11"])
+        assert result.status == FetchStatus.OK, result.error
+        assert result.data.datacom == date(2026, 11, 17)
+
+    def test_blank_dividends_are_retried(self, tmp_path):
+        answers = iter([b"", fixture_bytes("b3_proventos_ndiv11.json")])
+
+        class Flaky(FakeHttp):
+            def get(self, url, headers=None):
+                if url == b3.supplement_url("NDIV11"):
+                    return next(answers)
+                return super().get(url, headers)
+
+        [result] = OfficialFetcher(tmp_path, http=Flaky(etf_routes())).fetch(["NDIV11"])
+        assert result.data.datacom == date(2026, 11, 9)
+
+    def test_partial_etf_list_keeps_known_etfs_and_is_not_fresh(self, tmp_path):
+        OfficialFetcher(tmp_path, http=FakeHttp(etf_routes())).etfs()
+        routes = etf_routes() | {
+            b3.fund_list_url("ETF", 1): b'{"page": {"totalPages": 0}, "results": []}'
+        }
+        assert "NDIV11" in OfficialFetcher(tmp_path, http=FakeHttp(routes)).etfs(refresh=True)
+        # Sem nada salvo, a lista incompleta não pode valer por uma semana.
+        other = tmp_path / "novo"
+        assert "NDIV11" not in OfficialFetcher(other, http=FakeHttp(routes)).etfs()
+        assert "NDIV11" in OfficialFetcher(other, http=FakeHttp(etf_routes())).etfs()
+
+    def test_subscription_receipts_are_not_summed(self):
+        rows = dividends("PCIP", ("10/11/2026", "0,73", "17/11/2026"))
+        rows += dividends("PCIP", ("10/11/2026", "0,9697", "17/11/2026"), isin_suffix="R01M14")
+        payload = json.dumps({"cashDividends": rows}).encode()
+        [only] = b3.parse_distributions(payload, "PCIP11")
+        assert only.valor == Decimal("0.73")
+
+
+class TestFallbacks:
+    PCIP = "PATRIA CRÉDITO IMOBILIÁRIO ÍNDICE DE PREÇOS FII"
+
+    def pcip_routes(self) -> dict[str, bytes]:
+        """Fundo sem página no fiis.com.br e com outro nome e ISIN na CVM."""
+        year = date.today().year
+        return {
+            **etf_list_routes(fixture_bytes("b3_etfs.json")),
+            f"{cvm.BASE_URL}/{cvm.file_name(year)}": fixture_bytes("inf_mensal_fii_2026.zip"),
+            b3.funds_search_url("PCIP11"): fund_list(("PCIP", self.PCIP)),
+        }
+
+    def test_identity_from_fundosnet_by_name(self, tmp_path):
+        xml = fixture_bytes("fnet_aviso_mxrf11.xml").replace(b"MXRF11", b"PCIP11")
+        xml = xml.replace(CNPJ.encode(), b"28729197000113")
+        search = json.dumps({"data": [{"id": 99, "dataEntrega": ""}]}).encode()
+        routes = self.pcip_routes() | {
+            fundosnet.funds_url(self.PCIP): b'{"results": [{"id": 20523, "text": "FII PCIP PAX"}]}',
+            fundosnet.search_url(fund_id=20523): search,
+            fundosnet.search_url("28729197000113"): search,
+            fundosnet.document_url(99): xml,
+        }
+        [result] = OfficialFetcher(tmp_path, http=FakeHttp(routes)).fetch(["PCIP11"])
+        assert result.status == FetchStatus.OK, result.error
+        assert result.data.datacom == date(2026, 10, 30)
+        assert result.source_url == fundosnet.notice_page_url(99)
+
+    def test_b3_dividends_when_fundosnet_is_down(self, tmp_path):
+        rows = dividends(
+            "PCIP", ("08/12/2026", "1,00", "15/12/2026"), ("10/11/2026", "0,73", "17/11/2026")
+        )
+        routes = self.pcip_routes() | {
+            b3.supplement_url("PCIP11"): json.dumps({"cashDividends": rows}).encode()
+        }
+        [result] = OfficialFetcher(tmp_path, http=FakeHttp(routes)).fetch(["PCIP11"])
+        assert result.status == FetchStatus.OK, result.error
+        assert result.data.asset_type == AssetType.FII
+        assert result.data.datacom == date(2026, 12, 8)
+        assert result.data.rendimento_anterior == Decimal("0.73")
+        assert result.source_url == b3.supplement_url("PCIP11")
+
+    def test_fiis_page_changed_uses_registry(self, tmp_path):
+        routes = mxrf_routes() | {
+            "https://fiis.com.br/mxrf11/": b"<html>novo layout</html>",
+            f"{cvm.BASE_URL}/{cvm.file_name(date.today().year)}": fixture_bytes(
+                "inf_mensal_fii_2026.zip"
+            ),
+        }
+        [result] = OfficialFetcher(tmp_path, http=FakeHttp(routes)).fetch(["MXRF11"])
+        assert result.status == FetchStatus.OK, result.error
+        assert result.data.datacom == date(2026, 10, 30)
+
+    def test_catalog_survives_fiis_page_change(self, tmp_path):
+        routes = {
+            "https://fiis.com.br/lista-de-fundos-imobiliarios/": b"<html>novo layout</html>",
+            b3.fund_list_url("FII", 1): fund_list(("PCIP", self.PCIP)),
+            **etf_list_routes(fixture_bytes("b3_etfs.json")),
+        }
+        entries = OfficialFetcher(tmp_path, http=FakeHttp(routes)).fetch_catalog()
+        assert {"PCIP11", "NDIV11"} <= {e.ticker for e in entries}
+
+    def test_catalog_fails_only_without_any_source(self, tmp_path):
+        with pytest.raises(FetchError):
+            OfficialFetcher(tmp_path, http=FakeHttp({})).fetch_catalog()
+
+    def test_catalog_does_not_duplicate_b_tickers(self, tmp_path):
+        routes = {
+            "https://fiis.com.br/lista-de-fundos-imobiliarios/": fixture_bytes("fiis_lista.html"),
+            b3.fund_list_url("FII", 1): fund_list(("ARFI", "AQ3 RENDA"), ("MXRF", "MAXI RENDA")),
+        }
+        entries = OfficialFetcher(tmp_path, http=FakeHttp(routes)).fetch_catalog()
+        by_ticker = {e.ticker: e.name for e in entries}
+        assert "ARFI11B" in by_ticker and "ARFI11" not in by_ticker
+        assert by_ticker["MXRF11"] == "Maxi Renda"

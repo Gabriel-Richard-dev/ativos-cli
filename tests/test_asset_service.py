@@ -1,9 +1,11 @@
 from datetime import timedelta
+from decimal import Decimal
 
 import pytest
 
 from ativos_cli.errors import AssetNotFoundError, FetchError, InvalidTickerError
-from ativos_cli.models import CatalogEntry, DisplayStatus
+from ativos_cli.models import CatalogEntry, DisplayStatus, FundData
+from ativos_cli.utils.dates import now_utc
 from tests.conftest import failed_result, ok_result
 
 
@@ -126,3 +128,14 @@ def test_remove_and_history_count(service):
     assert service.history_count("MXRF11") == 1
     assert service.remove("MXRF11") is True
     assert service.history_count("MXRF11") == 1
+
+
+@pytest.mark.parametrize(("days", "kept"), [(40, True), (800, False)])
+def test_empty_answer_does_not_replace_recent_dividends(service, fetcher, repo, days, kept):
+    datacom = now_utc().date() - timedelta(days=days)
+    data = FundData(ticker="NDIV11", datacom=datacom, rendimento=Decimal("0.19"))
+    repo.save_snapshot(ok_result("NDIV11", data))
+    fetcher.results["NDIV11"] = ok_result("NDIV11")  # sem rendimento nenhum
+    [view] = service.refresh(["NDIV11"]).views
+    assert (view.valid.datacom == datacom) is kept
+    assert bool(view.last_error) is kept

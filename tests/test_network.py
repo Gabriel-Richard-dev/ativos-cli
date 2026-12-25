@@ -19,4 +19,11 @@ def test_fetch_real_fund(tmp_path):
 
 def test_fetch_real_catalog(tmp_path):
     entries = OfficialFetcher(tmp_path).fetch_catalog()
-    assert any(e.ticker == "MXRF11" for e in entries)
+    tickers = {e.ticker for e in entries}
+    assert {"MXRF11", "PCIP11", "XPCA11", "QQQI11"} <= tickers
+
+
+def test_fetch_real_fund_without_fiis_page(tmp_path):
+    [result] = OfficialFetcher(tmp_path).fetch(["PCIP11"])
+    assert result.status == FetchStatus.OK, result.error
+    assert result.data.datacom is not None

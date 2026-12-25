@@ -5,6 +5,7 @@ a cada `config.DOWNLOAD_DELAY_SECONDS` (ou o valor de `config.HOST_DELAY_SECONDS
 paralelismo é limitado por quem chama.
 """
 
+import http.client
 import threading
 import time
 import urllib.error
@@ -53,18 +54,19 @@ class Http:
         request = urllib.request.Request(
             url, headers={"User-Agent": config.USER_AGENT, **(headers or {})}
         )
-        for attempt in range(config.RETRY_TIMES + 1):
-            self._wait_turn(urlsplit(url).netloc)
+        host = urlsplit(url).netloc
+        timeout = config.HOST_TIMEOUT_SECONDS.get(host, config.DOWNLOAD_TIMEOUT_SECONDS)
+        retries = config.HOST_RETRY_TIMES.get(host, config.RETRY_TIMES)
+        for attempt in range(retries + 1):
+            self._wait_turn(host)
             try:
-                with urllib.request.urlopen(
-                    request, timeout=config.DOWNLOAD_TIMEOUT_SECONDS
-                ) as response:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
                     return response.read()
             except urllib.error.HTTPError as exc:
-                if exc.code not in RETRY_STATUS or attempt == config.RETRY_TIMES:
+                if exc.code not in RETRY_STATUS or attempt == retries:
                     raise HttpStatusError(exc.code, url) from None
-            except (urllib.error.URLError, TimeoutError, OSError) as exc:
-                if attempt == config.RETRY_TIMES:
+            except (OSError, http.client.HTTPException) as exc:  # inclui URLError e timeout
+                if attempt == retries:
                     raise FetchError(describe_network_error(exc)) from None
             time.sleep(2**attempt)
         raise AssertionError("inalcançável")

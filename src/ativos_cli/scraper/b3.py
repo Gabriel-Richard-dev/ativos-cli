@@ -4,13 +4,15 @@
   seguinte e fica em cache no diretório de dados, então cada dia é baixado uma vez.
 - Cotação do momento (com atraso de 15 minutos): serviço público de cotações da B3,
   usado como cotação-base provisória enquanto o COTAHIST do dia não sai.
-- ETFs: a lista de fundos de índice listados e os proventos em dinheiro de cada um
-  (os ETFs não publicam avisos estruturados no FundosNet, como os FIIs).
+- Fundos listados: a lista de ETFs, FIIs, Fiagros e FI-Infra, e os proventos em dinheiro
+  de cada um. Para os ETFs é a única fonte (eles não publicam avisos estruturados no
+  FundosNet); para os demais, a reserva.
 """
 
 import base64
 import io
 import json
+import re
 import threading
 import zipfile
 from dataclasses import dataclass
@@ -31,10 +33,14 @@ SUPPLEMENT_URL = (
 )
 # Categorias de ETF na B3: ações, renda fixa, fundos imobiliários e criptoativos.
 ETF_TYPES = ("ETF", "ETF-RF", "ETF-FII", "ETF-CRIPTO")
+# Fundos que distribuem rendimentos como os FIIs.
+FUND_TYPES = ("FII", "FIAGRO", "FIAGRO-FII", "FI-INFRA")
 # A B3 recusa páginas maiores que isso (responde lista vazia).
 ETF_PAGE_SIZE = 100
 # Código de "fundos" no serviço de proventos (vale para ETFs e FIIs).
 SUPPLEMENT_FUND_TYPE = 7
+# ISIN de recibo de subscrição (ex.: BRPCIPR01M14): tem provento próprio, na mesma data-com.
+_RECEIPT_ISIN = re.compile(r"^BR[A-Z0-9]{4}R\d")
 # Mercado à vista: é onde as cotas de FII são negociadas.
 SPOT_MARKET = "010"
 # Mercados aceitos na cotação do momento: FIIs aparecem como "Vista", ETFs como "ETF"
@@ -65,14 +71,13 @@ def parse_cotahist(payload: bytes) -> dict[str, Decimal]:
     return closes
 
 
-def funds_search_url(ticker: str) -> str:
+def funds_search_url(ticker: str, fund_type: str = "FII") -> str:
     query = {"language": "pt-br", "pageNumber": 1, "pageSize": 20}
-    query |= {"keyword": ticker[:4], "typeFund": "FII"}
-    return f"{FUNDS_URL}/{base64.b64encode(json.dumps(query).encode()).decode()}"
+    return f"{FUNDS_URL}/{_encode(query | {'keyword': ticker[:4], 'typeFund': fund_type})}"
 
 
 def parse_fund_name(payload: bytes, ticker: str) -> str | None:
-    """Nome oficial do FII listado com o código do ticker (as 4 letras), se houver."""
+    """Nome oficial do fundo listado com o código do ticker (as 4 letras), se houver."""
     try:
         results = json.loads(payload).get("results") or []
     except (ValueError, AttributeError) as exc:
@@ -87,12 +92,12 @@ def _encode(query: dict) -> str:
     return base64.b64encode(json.dumps(query).encode()).decode()
 
 
-def etf_list_url(etf_type: str, page: int) -> str:
+def fund_list_url(fund_type: str, page: int) -> str:
     query = {"language": "pt-br", "pageNumber": page, "pageSize": ETF_PAGE_SIZE}
-    return f"{FUNDS_URL}/{_encode(query | {'keyword': '', 'typeFund': etf_type})}"
+    return f"{FUNDS_URL}/{_encode(query | {'keyword': '', 'typeFund': fund_type})}"
 
 
-def parse_etf_list(payload: bytes) -> tuple[dict[str, str], int]:
+def parse_fund_list(payload: bytes) -> tuple[dict[str, str], int]:
     """Tickers (código + "11") e nomes de uma página da lista, e o total de páginas.
 
     A B3 às vezes responde "0 registros" por engano; quem chama tenta de novo.
@@ -102,20 +107,20 @@ def parse_etf_list(payload: bytes) -> tuple[dict[str, str], int]:
         pages = int((data.get("page") or {}).get("totalPages") or 0)
         results = data.get("results") or []
     except (ValueError, AttributeError, TypeError) as exc:
-        raise ParseError("Resposta inesperada da lista de ETFs da B3.") from exc
-    etfs = {}
+        raise ParseError("Resposta inesperada da lista de fundos da B3.") from exc
+    funds = {}
     for fund in results:
         code = (fund.get("acronym") or "").strip().upper()
         if len(code) != 4:
             continue
         name = " ".join((fund.get("fundName") or fund.get("tradingName") or code).split())
-        etfs[f"{code}11"] = name
-    return etfs, pages
+        funds[f"{code}11"] = name
+    return funds, pages
 
 
 @dataclass(frozen=True)
 class Distribution:
-    """Provento em dinheiro de um ETF: data-com, valor por cota e pagamento."""
+    """Provento em dinheiro de um fundo: data-com, valor por cota e pagamento."""
 
     datacom: date
     valor: Decimal
@@ -130,8 +135,9 @@ def supplement_url(ticker: str) -> str:
 def parse_distributions(payload: bytes, ticker: str) -> list[Distribution]:
     """Proventos em dinheiro do ticker, da data-com mais nova para a mais antiga.
 
-    Amortizações ficam de fora. Proventos com a mesma data-com são somados. A B3 responde
-    vazio para fundos sem cadastro de proventos (ex.: ETFs de renda fixa): lista vazia.
+    Amortizações e recibos de subscrição ficam de fora. Proventos com a mesma data-com são
+    somados. A B3 responde vazio para fundos sem cadastro de proventos (ex.: ETFs de renda
+    fixa), mas às vezes também por engano: quem chama tenta de novo.
     """
     if not payload.strip():
         return []
@@ -142,7 +148,9 @@ def parse_distributions(payload: bytes, ticker: str) -> list[Distribution]:
     by_date: dict[date, Distribution] = {}
     for row in rows:
         isin = (row.get("isinCode") or row.get("assetIssued") or "").upper()
-        if isin[2:6] != ticker[:4] or "AMORT" in (row.get("label") or "").upper():
+        if isin[2:6] != ticker[:4] or _RECEIPT_ISIN.match(isin):
+            continue
+        if "AMORT" in (row.get("label") or "").upper():
             continue
         datacom = parse_date(row.get("lastDatePrior"))
         valor = to_decimal(row.get("rate"))
